@@ -31,6 +31,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import org.futo.voiceinput.shared.ggml.InferenceCancelledException
 import org.futo.voiceinput.shared.ggml.InvalidModelException
+import org.futo.voiceinput.shared.live.LiveDictation
 import org.futo.voiceinput.shared.types.AudioRecognizerListener
 import org.futo.voiceinput.shared.types.InferenceState
 import org.futo.voiceinput.shared.types.Language
@@ -113,6 +114,14 @@ class AudioRecognizer(
     private var loadModelJob: Job? = null
 
     private var focusRequest: AudioFocusRequest? = null
+
+    // Live dictation (text while speaking, rewritten at pauses). Non-null for
+    // the length of one recording when its model files are installed; the
+    // built-in record-then-transcribe path below is then not used at all.
+    private var live: LiveDictation? = null
+    // Samples read from the mic in this recording. The built-in path could use
+    // floatSamples.position() for this; live dictation does not fill floatSamples.
+    private var samplesHeard = 0
 
     private var communicationDevice = "unknown"
 
@@ -225,6 +234,9 @@ class AudioRecognizer(
         modelJob?.cancel()
         isRecording = false
 
+        live?.cancel()
+        live = null
+
         modelRunner.cancelAll()
 
         unfocusAudio()
@@ -333,9 +345,22 @@ class AudioRecognizer(
             if (nRead <= 0) break
             yield()
 
-            var isRunningOutOfSpace = (floatSamples.remaining() < nRead.coerceAtLeast(1600)) && !expandSpaceIfAllowed()
+            val live = live
+            if (live != null && live.loadFailed) {
+                yield()
+                withContext(Dispatchers.Main) {
+                    reset()
+                    listener.modelLoadingFailed()
+                }
+                return
+            }
 
-            val hasNotTalkedRecently = hasTalked && (numConsecutiveNonSpeech > 66) && useVAD
+            // Live dictation keeps no whole-recording buffer, so it cannot run
+            // out of space, and it does not stop at the first pause: pauses are
+            // where it rewrites. It stops by itself only after a long silence.
+            var isRunningOutOfSpace = live == null && (floatSamples.remaining() < nRead.coerceAtLeast(1600)) && !expandSpaceIfAllowed()
+
+            val hasNotTalkedRecently = if (live != null) live.idleTooLong else (hasTalked && (numConsecutiveNonSpeech > 66) && useVAD)
             if (isRunningOutOfSpace || hasNotTalkedRecently) {
                 yield()
                 withContext(Dispatchers.Main) {
@@ -374,11 +399,16 @@ class AudioRecognizer(
                 }
             }
 
-            floatSamples.put(samples.sliceArray(0 until nRead).map { it.toFloat() / Short.MAX_VALUE.toFloat() }.toFloatArray())
+            if (live != null) {
+                live.feed(samples, nRead)
+            } else {
+                floatSamples.put(samples.sliceArray(0 until nRead).map { it.toFloat() / Short.MAX_VALUE.toFloat() }.toFloatArray())
+            }
+            samplesHeard += nRead
 
             // Don't set hasTalked if the start sound may still be playing, otherwise on some
             // devices the rms just explodes and `hasTalked` is always true
-            val startSoundPassed = (floatSamples.position() > 16000 * 0.6)
+            val startSoundPassed = (samplesHeard > 16000 * 0.6)
             if (!startSoundPassed) {
                 numConsecutiveSpeech = 0
                 numConsecutiveNonSpeech = 0
@@ -396,7 +426,7 @@ class AudioRecognizer(
             }
 
             // Check if mic is blocked
-            val blockCheckTimePassed = (floatSamples.position() > 2 * 16000) // two seconds
+            val blockCheckTimePassed = (samplesHeard > 2 * 16000) // two seconds
             if (!anyNoiseAtAll && canMicBeBlocked && blockCheckTimePassed) {
                 isMicBlocked = true
             }
@@ -423,7 +453,11 @@ class AudioRecognizer(
                 val nRead2 = recorder.read(
                     samples, 0, 1600, AudioRecord.READ_NON_BLOCKING
                 )
-                if (nRead2 > 0) {
+                if (nRead2 > 0 && live != null) {
+                    live.feed(samples, nRead2)
+                    samplesHeard += nRead2
+                } else if (nRead2 > 0) {
+                    samplesHeard += nRead2
                     if (floatSamples.remaining() < nRead2 && !expandSpaceIfAllowed()) {
                         yield()
                         withContext(Dispatchers.Main) {
@@ -498,6 +532,16 @@ class AudioRecognizer(
     }
 
     private fun startRecording() {
+        samplesHeard = 0
+        live = if (LiveDictation.available(context)) {
+            LiveDictation(context, settings.decodingConfiguration.glossary) { text ->
+                listener.partialResult(text)
+            }
+        } else {
+            Log.i("LiveDictation", "no model files installed; using built-in voice input")
+            null
+        }
+
         val device = try {
             createRecorderAndJob(settings.recordingConfiguration.preferBluetoothMic)
         } catch (e: SecurityException) {
@@ -510,6 +554,10 @@ class AudioRecognizer(
         focusAudio()
 
         listener.recordingStarted(device)
+
+        // Live dictation loads its own models; loading the built-in ones too
+        // would only cost memory.
+        if (live != null) return
 
         loadModelJob = lifecycleScope.launch {
             withContext(Dispatchers.Default) {
@@ -589,9 +637,18 @@ class AudioRecognizer(
 
         listener.processing()
 
+        val live = live
         modelJob = lifecycleScope.launch {
             withContext(Dispatchers.Default) {
-                runModel()
+                if (live != null) {
+                    // Waits for rewrites still running, then hands over the text.
+                    val text = live.finish()
+                    withContext(Dispatchers.Main) {
+                        listener.finished(text)
+                    }
+                } else {
+                    runModel()
+                }
             }
         }
     }

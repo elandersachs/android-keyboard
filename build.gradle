@@ -187,6 +187,12 @@ android {
         testApplicationId 'org.futo.inputmethod.latin.tests'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = false
+
+        // This fork is built for arm64 phones only; the live dictation engine
+        // in voiceinput-shared is compiled for nothing else.
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
     }
 
     bundle {

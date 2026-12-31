@@ -39,9 +39,12 @@ val CAN_EXPAND_SPACE = SettingsKey(
     default = true
 )
 
+// Off by default in this fork: asking for audio focus is what pauses music
+// and podcasts the moment the mic is tapped. With it off, playback carries on
+// while dictating. (Upstream default: true.)
 val AUDIO_FOCUS = SettingsKey(
     key = booleanPreferencesKey("request_audio_focus"),
-    default = true
+    default = false
 )
 
 val USE_VAD_AUTOSTOP = SettingsKey(
