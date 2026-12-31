@@ -52,4 +52,18 @@ pause, how long each correction took and whether it changed the text.
 
 ## Building
 
-`./gradlew assembleUnstableDebug` after `git submodule update --init`.
+1. `git submodule update --init`, then `git lfs pull` inside
+   `java/assets/futo-swipe` (the swipe models; the build refuses to start
+   while they are still placeholders).
+2. Put the signing key next to `build.gradle` as `keystore.properties` and
+   `sachs-keyboard.jks`. They are not in Git; the copies are on Server 4 under
+   `/persist/work/sachs-keyboard/signing/`.
+3. `./gradlew assembleUnstableRelease`. Use the release build on a phone: the
+   debug build runs the keyboard's own code unoptimised and feels slow.
+
+## Putting the model files on a phone
+
+Files pushed from a computer (adb, the Federation's push tool) arrive owned by
+the phone's shell user, and the keyboard cannot open them until they are made
+readable to everyone: `chmod 664` on the three files. The log says so plainly
+when this is the problem.

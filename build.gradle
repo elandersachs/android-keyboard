@@ -459,3 +459,21 @@ dependencies {
 
 project.logger.lifecycle("versionCode = ${android.defaultConfig.versionCode}")
 project.logger.lifecycle("versionName = ${android.defaultConfig.versionName}")
+// Fork addition. The swipe-typing models under java/assets are stored with
+// Git LFS. A checkout made without LFS leaves 130-byte placeholder files in
+// their place; the app then builds and installs normally but crashes on the
+// first swipe. Stop the build here instead, with the fix in the message.
+tasks.register('checkNoLfsPlaceholders') {
+    doLast {
+        def placeholders = fileTree('java/assets').files.findAll { file ->
+            file.length() < 1024 && file.text.startsWith('version https://git-lfs.github.com/spec/v1')
+        }
+        if (!placeholders.isEmpty()) {
+            throw new GradleException(
+                "These model files are Git LFS placeholders, not the real files:\n  " +
+                placeholders.collect { rootProject.relativePath(it) }.join("\n  ") +
+                "\nRun `git lfs pull` inside java/assets/futo-swipe, then build again.")
+        }
+    }
+}
+preBuild.dependsOn 'checkNoLfsPlaceholders'

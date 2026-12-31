@@ -93,6 +93,14 @@ internal object LiveDictationModels {
 
     private fun loadIfPresent(file: File, threads: Int): Long {
         if (!file.isFile) return 0L
+        // A file copied in from a computer (adb, USB) can belong to another
+        // user on the phone, in which case it is visible here but cannot be
+        // opened, and the engine would only report a vague load error.
+        if (!file.canRead()) {
+            Log.e(TAG, "${file.name}: present but this app is not allowed to read it " +
+                "(file permissions). Make it world-readable or copy it in with a file manager.")
+            return 0L
+        }
         val started = System.currentTimeMillis()
         val handle = LiveDictationNative.load(file.absolutePath, threads)
         Log.i(TAG, "${file.name}: ${if (handle != 0L) "loaded" else "FAILED"} in ${System.currentTimeMillis() - started} ms")
