@@ -67,15 +67,15 @@ val ThemeOptions = mapOf(
 
 val ThemeOptionKeys = ThemeOptions.keys
 
+// Fork change: upstream gives its development builds a striped black and
+// brown theme so they cannot be mistaken for a release. This fork is always
+// built from the development flavour, so it takes the release default
+// instead: the phone's own Material You colours, light or dark with the system.
 fun defaultThemeOption(context: Context): ThemeOption =
-    if(context.resources.getBoolean(R.bool.use_dev_styling)) {
-        DevTheme
+    if(DynamicSystemTheme.available(context)) {
+        DynamicSystemTheme
     } else {
-        if(DynamicSystemTheme.available(context)) {
-            DynamicSystemTheme
-        } else {
-            DefaultDarkScheme
-        }
+        DefaultDarkScheme
     }
 
 fun getThemeOption(context: Context, key: String): ThemeOption? {

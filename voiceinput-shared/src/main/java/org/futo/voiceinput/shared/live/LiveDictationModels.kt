@@ -20,8 +20,12 @@ import java.io.File
  * only final.gguf text appears phrase by phrase at pauses. With neither, live
  * dictation is unavailable and the keyboard uses its built-in voice input.
  *
- * Loaded models are kept between dictations so the second one starts at once,
- * and are freed by [release] when the keyboard frees its other voice models.
+ * Loaded models stay loaded for [KEEP_LOADED_MINUTES] after the last dictation,
+ * so dictating again within that time starts at once and at full speed. The
+ * weights are memory-mapped from the files, which lets the phone take that
+ * memory back whenever it needs it, so keeping them loaded costs little; the
+ * first phrases after a fresh load are the slow ones, while the weights are
+ * still being read in.
  */
 internal object LiveDictationModels {
     private const val TAG = "LiveDictation"
@@ -42,7 +46,37 @@ internal object LiveDictationModels {
         val finalLock = Any()
     }
 
+    private const val KEEP_LOADED_MINUTES = 10L
+
     private var loaded: Loaded? = null
+
+    private val releaseTimer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor {
+        Thread(it, "LiveDictation-release").apply { isDaemon = true }
+    }
+    private var pendingRelease: java.util.concurrent.ScheduledFuture<*>? = null
+    private var dictationsRunning = 0
+
+    /** A dictation is starting: the models must not be released under it. */
+    @Synchronized
+    fun dictationStarted() {
+        dictationsRunning++
+        pendingRelease?.cancel(false)
+        pendingRelease = null
+    }
+
+    /** A dictation ended: release the models if no other starts in time. */
+    @Synchronized
+    fun dictationEnded() {
+        dictationsRunning = (dictationsRunning - 1).coerceAtLeast(0)
+        if (dictationsRunning > 0) return
+        pendingRelease?.cancel(false)
+        pendingRelease = releaseTimer.schedule({ releaseIfIdle() }, KEEP_LOADED_MINUTES, java.util.concurrent.TimeUnit.MINUTES)
+    }
+
+    @Synchronized
+    private fun releaseIfIdle() {
+        if (dictationsRunning == 0) release()
+    }
 
     private fun folder(context: Context): File? = context.getExternalFilesDir("live-dictation")
 
@@ -82,11 +116,11 @@ internal object LiveDictationModels {
     }
 
     @Synchronized
-    fun release() {
+    private fun release() {
         loaded?.let {
             if (it.live != 0L) synchronized(it.liveLock) { LiveDictationNative.free(it.live) }
             if (it.final != 0L) synchronized(it.finalLock) { LiveDictationNative.free(it.final) }
-            Log.i(TAG, "models released")
+            Log.i(TAG, "models released after $KEEP_LOADED_MINUTES minutes without dictation")
         }
         loaded = null
     }

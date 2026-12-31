@@ -2,7 +2,6 @@ package org.futo.voiceinput.shared.whisper
 
 import android.content.Context
 import org.futo.voiceinput.shared.ggml.WhisperGGML
-import org.futo.voiceinput.shared.live.LiveDictation
 import org.futo.voiceinput.shared.types.ModelLoader
 
 
@@ -33,9 +32,5 @@ class ModelManager(
         }
 
         loadedModels.clear()
-
-        // The live dictation models are far larger than the built-in ones, so
-        // they are let go at the same moment.
-        LiveDictation.releaseModels()
     }
 }

@@ -75,8 +75,6 @@ class LiveDictation(
         /** Whether model files are installed; when false the caller uses built-in voice input. */
         fun available(context: Context): Boolean = LiveDictationModels.filesPresent(context)
 
-        /** Frees the loaded models (called when the keyboard frees its other voice models). */
-        fun releaseModels() = LiveDictationModels.release()
     }
 
     private class Phrase(val number: Int, val audioMs: Long, val detectorSpeechMs: Long) {
@@ -132,6 +130,7 @@ class LiveDictation(
     @Volatile private var samplesHeardByLive = 0L
 
     init {
+        LiveDictationModels.dictationStarted()
         liveWorker.execute {
             val loaded = LiveDictationModels.obtain(context)
             if (loaded == null) {
@@ -213,6 +212,7 @@ class LiveDictation(
         finalWorker.shutdown()
         val finalDone = finalWorker.awaitTermination(FINISH_WAIT_MS, TimeUnit.MILLISECONDS)
         speechDetector.close()
+        LiveDictationModels.dictationEnded()
 
         val text = composeText()
         synchronized(textLock) {
@@ -233,6 +233,7 @@ class LiveDictation(
         liveWorker.shutdownNow()
         finalWorker.shutdownNow()
         speechDetector.close()
+        LiveDictationModels.dictationEnded()
     }
 
     // Recorder thread, recorderLock held.
@@ -295,6 +296,14 @@ class LiveDictation(
             "${phrase.detectorSpeechMs} ms of speech, live text ${liveText.length} characters, " +
             "live model was $lagMs ms behind the mic")
 
+        // A phrase the live model heard no words in is a noise: a click, a
+        // cough, a beat of music the speech detector took for a voice. The
+        // stronger model, made to transcribe it anyway, invents a word
+        // ("Four", "Oh"), so such a phrase is not sent to it at all.
+        if (loaded.live != 0L && liveText.isBlank()) {
+            if (audio != null) Log.i(TAG, "phrase ${phrase.number}: no words from the live model; treated as noise, not rewritten")
+            return
+        }
         if (audio != null && loaded.final != 0L) {
             finalWorker.execute { rewritePhrase(loaded, phrase, audio) }
         }
@@ -323,8 +332,12 @@ class LiveDictation(
 
     private fun composeText(): String = synchronized(textLock) {
         (phrases.map { it.finalText ?: it.liveText } + currentLiveText)
-            .filter { it.isNotBlank() }
+            .map { SpokenText.tidy(it) }
+            .filter { it.isNotEmpty() }
             .joinToString(" ")
+            // A spoken "new line" ends its phrase with the break; the joining
+            // space would otherwise indent the next line.
+            .replace("\n ", "\n")
     }
 
     private fun publish() {
