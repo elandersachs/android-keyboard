@@ -79,6 +79,19 @@ android {
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         consumerProguardFiles "consumer-rules.pro"
+
+        // Live dictation engine (src/main/cpp). arm64 only: see the note on
+        // CPU features in its CMakeLists.txt.
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    ndkVersion '28.2.13676358'
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+        }
     }
 
     buildTypes {
