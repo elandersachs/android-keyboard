@@ -56,8 +56,15 @@ class LiveDictation(
         private const val LONG_PHRASE_SAMPLES = 10 * SAMPLE_RATE
         private const val MAX_PHRASE_SAMPLES = 20 * SAMPLE_RATE
         private const val LONG_PHRASE_PAUSE_FRAMES = 1
-        // Quiet kept in front of a phrase; models miss the first word without it.
-        private const val LEAD_IN_SAMPLES = SAMPLE_RATE / 2
+        // The live model reports a word up to about a second after it was
+        // spoken, in bursts. Only when its text has stood still this long is
+        // the speaker really pausing rather than mid-sentence.
+        private const val LIVE_QUIET_SAMPLES = SAMPLE_RATE
+        // Audio kept while nobody seems to be speaking. It has to reach back
+        // past the live model's delay: if the speech detector misses a quiet
+        // voice, the first sign of speech is live text arriving, and the audio
+        // of those words must still be here for the rewrite.
+        private const val LEAD_IN_SAMPLES = 2 * SAMPLE_RATE
 
         // An open mic nobody is talking into keeps a model running; stop it.
         private const val IDLE_STOP_SAMPLES = 30 * SAMPLE_RATE
@@ -72,7 +79,7 @@ class LiveDictation(
         fun releaseModels() = LiveDictationModels.release()
     }
 
-    private class Phrase(val number: Int) {
+    private class Phrase(val number: Int, val audioMs: Long, val detectorSpeechMs: Long) {
         var liveText = ""
         var finalText: String? = null
     }
@@ -110,6 +117,15 @@ class LiveDictation(
     private var silentFrames = 0
     private var samplesSinceSpeech = 0
     private var phraseCount = 0
+    private var phraseDetectorSpeechFrames = 0
+
+    // What the live model has said about the phrase now being spoken. Written
+    // by the live worker, read by the recorder to decide where phrases end.
+    // phraseEpoch counts phrases, so audio fed before a phrase closed cannot
+    // mark the next phrase as having text when the worker gets to it late.
+    @Volatile private var phraseEpoch = 0
+    @Volatile private var liveHasText = false
+    @Volatile private var liveTextChangedAtSample = 0L
 
     // Diagnostics: how far the live model is behind the microphone.
     @Volatile private var samplesFed = 0L
@@ -141,7 +157,8 @@ class LiveDictation(
         val chunk = FloatArray(count) { samples[it] / 32768f }
         phraseAudio.append(chunk)
         samplesFed += count
-        liveWorker.execute { hearLive(chunk) }
+        val epoch = phraseEpoch
+        liveWorker.execute { hearLive(chunk, epoch) }
 
         for (i in 0 until count) {
             detectorFrame[detectorFill++] = samples[i]
@@ -149,6 +166,7 @@ class LiveDictation(
                 detectorFill = 0
                 if (speechDetector.isSpeech(detectorFrame)) {
                     phraseHasSpeech = true
+                    phraseDetectorSpeechFrames++
                     silentFrames = 0
                     samplesSinceSpeech = 0
                 } else {
@@ -159,13 +177,19 @@ class LiveDictation(
         }
         if (samplesSinceSpeech >= IDLE_STOP_SAMPLES) idleTooLong = true
 
-        if (!phraseHasSpeech) {
+        // Two witnesses to speech: the detector, and the live model having
+        // produced words. Either is enough. The rewrite replaces the live text
+        // of the whole phrase, so the audio kept for it must cover every word
+        // the live model heard, including ones the detector missed.
+        val liveModel = models?.live ?: 0L
+        if (!phraseHasSpeech && !liveHasText) {
             // Still waiting for the speaker: keep only the lead-in.
             phraseAudio.keepLast(LEAD_IN_SAMPLES)
             return
         }
         val length = phraseAudio.size
-        val phraseEnded = silentFrames >= PAUSE_FRAMES ||
+        val liveQuiet = liveModel == 0L || samplesFed - liveTextChangedAtSample >= LIVE_QUIET_SAMPLES
+        val phraseEnded = (silentFrames >= PAUSE_FRAMES && liveQuiet) ||
             (length >= LONG_PHRASE_SAMPLES && silentFrames >= LONG_PHRASE_PAUSE_FRAMES) ||
             length >= MAX_PHRASE_SAMPLES
         if (phraseEnded) closePhrase(rewrite = true)
@@ -180,7 +204,7 @@ class LiveDictation(
             if (stopped) return composeText()
             // Speech too short for the detector to have noticed is still in the
             // live model; flush it, but do not send near-silence for a rewrite.
-            closePhrase(rewrite = phraseHasSpeech)
+            closePhrase(rewrite = phraseHasSpeech || liveHasText)
             stopped = true
         }
         // Rewrites are queued by the live worker, so it has to drain first.
@@ -215,20 +239,37 @@ class LiveDictation(
     private fun closePhrase(rewrite: Boolean) {
         val audio = phraseAudio.toArray()
         phraseAudio.clear()
+        val phrase = Phrase(
+            number = ++phraseCount,
+            audioMs = audio.size * 1000L / SAMPLE_RATE,
+            detectorSpeechMs = phraseDetectorSpeechFrames * 30L
+        )
         phraseHasSpeech = false
         silentFrames = 0
-        val phrase = Phrase(++phraseCount)
+        phraseDetectorSpeechFrames = 0
+        phraseEpoch++
+        liveHasText = false
+        liveTextChangedAtSample = samplesFed
         liveWorker.execute { endLivePhrase(phrase, if (rewrite) audio else null) }
     }
 
     // Live worker.
-    private fun hearLive(chunk: FloatArray) {
+    private fun hearLive(chunk: FloatArray, epoch: Int) {
         val loaded = models ?: return
         if (loaded.live == 0L) return
         val text = synchronized(loaded.liveLock) { LiveDictationNative.streamFeed(loaded.live, chunk, chunk.size) }
         samplesHeardByLive += chunk.size
         if (text == null) return
-        synchronized(textLock) { currentLiveText = text.trim() }
+        val trimmed = text.trim()
+        val changed = synchronized(textLock) {
+            val different = trimmed != currentLiveText
+            currentLiveText = trimmed
+            different
+        }
+        if (changed && epoch == phraseEpoch) {
+            liveHasText = trimmed.isNotEmpty()
+            liveTextChangedAtSample = samplesFed
+        }
         publish()
     }
 
@@ -250,7 +291,9 @@ class LiveDictation(
             currentLiveText = ""
         }
         publish()
-        Log.i(TAG, "phrase ${phrase.number}: live text settled, live model was $lagMs ms behind the mic")
+        Log.i(TAG, "phrase ${phrase.number}: ${phrase.audioMs} ms of audio, speech detector heard " +
+            "${phrase.detectorSpeechMs} ms of speech, live text ${liveText.length} characters, " +
+            "live model was $lagMs ms behind the mic")
 
         if (audio != null && loaded.final != 0L) {
             finalWorker.execute { rewritePhrase(loaded, phrase, audio) }
@@ -264,7 +307,7 @@ class LiveDictation(
             LiveDictationNative.transcribe(loaded.final, audio, audio.size, vocabulary)
         }
         val tookMs = System.currentTimeMillis() - started
-        val audioMs = audio.size * 1000L / SAMPLE_RATE
+        val audioMs = phrase.audioMs
         if (text == null) {
             Log.e(TAG, "phrase ${phrase.number}: rewrite failed after $tookMs ms; live text kept")
             return
@@ -273,8 +316,8 @@ class LiveDictation(
             phrase.finalText = text.trim()
             phrase.finalText != phrase.liveText
         }
-        Log.i(TAG, "phrase ${phrase.number}: rewrote $audioMs ms of speech in $tookMs ms, " +
-            if (changed) "text changed" else "text unchanged")
+        Log.i(TAG, "phrase ${phrase.number}: rewrote $audioMs ms of audio in $tookMs ms, " +
+            (if (changed) "text changed" else "text unchanged") + ", now ${text.trim().length} characters")
         publish()
     }
 

@@ -58,10 +58,18 @@ void free_engine(Engine * e) {
     delete e;
 }
 
+// True while a model is being loaded. The engine's INFO lines are far too many
+// to keep during dictation, but during a load they say how the model was
+// opened (memory-mapped or copied, which backend), which is what explains a
+// slow or memory-hungry model later.
+bool g_loading = false;
+
 void engine_log(transcribe_log_level level, const char * text, void *) {
-    // The engine is chatty at INFO; warnings and errors are what explain a
-    // failed load or an ignored word list.
-    if (level == TRANSCRIBE_LOG_LEVEL_WARN || level == TRANSCRIBE_LOG_LEVEL_ERROR) LOGE("engine: %s", text);
+    if (level == TRANSCRIBE_LOG_LEVEL_WARN || level == TRANSCRIBE_LOG_LEVEL_ERROR) {
+        LOGE("engine: %s", text);
+    } else if (g_loading && level == TRANSCRIBE_LOG_LEVEL_INFO) {
+        LOGI("engine: %s", text);
+    }
 }
 
 } // namespace
@@ -83,7 +91,9 @@ JNIEXPORT jlong JNICALL Java_org_futo_voiceinput_shared_live_LiveDictationNative
     transcribe_model_load_params load;
     transcribe_model_load_params_init(&load);
     load.backend = TRANSCRIBE_BACKEND_CPU;
+    g_loading = true;
     transcribe_status status = transcribe_model_load_file(path.c_str(), &load, &e->model);
+    g_loading = false;
     if (status != TRANSCRIBE_OK) {
         LOGE("load %s failed: %s", path.c_str(), transcribe_status_string(status));
         free_engine(e);
